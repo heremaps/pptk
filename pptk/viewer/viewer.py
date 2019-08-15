@@ -51,7 +51,7 @@ class viewer:
         s.bind(('localhost', 0))
         s.listen(0)
         self._process = subprocess.Popen(
-            [os.path.join(_viewer_dir, 'viewer'), str(s.getsockname()[1])],
+            [os.path.join(_viewer_dir, 'viewer'), str(s.getsockname()[1]),'100','1000'],
             stdout=subprocess.PIPE,
             stderr=(None if debug else subprocess.PIPE))
         if debug:
@@ -121,6 +121,8 @@ class viewer:
         show_info          bool             Show information text overlay
         show_axis          bool             Show axis / look-at cursor
         theta              float32          Camera elevation angle (radians)
+        vFOV               float32          Camera vertical field of view
+        window_size        2 x uint         set window size
         =================  ===============  =================================
 
         (phi, theta, r) are spherical coordinates specifying camera position
@@ -295,7 +297,7 @@ class viewer:
 
         """
         msg = struct.pack('b', 6) + _pack_string(os.path.abspath(filename))
-        self.__send(msg)
+        self.__send(msg, True)
 
     def play(self, poses, ts=[], tlim=[-numpy.inf, numpy.inf], repeat=False,
              interp='cubic_natural'):
@@ -440,7 +442,7 @@ class viewer:
         # send message to viewer
         self.__send(msg)
 
-    def __send(self, msg):
+    def __send(self, msg, blocking = False):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect(('localhost', self._portNumber))
         totalSent = 0
@@ -449,6 +451,13 @@ class viewer:
             if sent == 0:
                 raise RuntimeError("socket connection broken")
             totalSent = totalSent + sent
+        if blocking:
+            s.setblocking(1)
+            buf = b''
+            while len(buf) == 0:
+                buf += s.recv(1)
+            if buf != b'c':
+                raise RuntimeError('expecting return code \'c\'')
         s.close()
 
     def __query(self, msg):
@@ -601,10 +610,12 @@ def _init_properties():
     _properties['phi'] = _encode_float
     _properties['theta'] = _encode_float
     _properties['r'] = _encode_float
+    _properties['vFOV'] = _encode_float
     _properties['selected'] = _encode_uints
     _properties['color_map'] = _encode_rgbas
     _properties['color_map_scale'] = _encode_floats
     _properties['curr_attribute_id'] = _encode_uint
+    _properties['window_size'] = _encode_uints
 
 
 def _construct_get_msg(prop_name):
