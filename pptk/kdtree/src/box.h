@@ -158,13 +158,9 @@ template <typename T, typename Q, int dim, typename DistT>
 void MinDist2Vec(DistT* v, const Q* q, const Box<T, dim>& box) {
   for (int i = 0; i < dim; i++) {
     DistT d_min = (DistT)box.min(i) - (DistT)q[i];
-    DistT d_max = (DistT)box.max(i) - (DistT)q[i];
-    if (d_min > (DistT)0.0)
-      v[i] = d_min * d_min;
-    else if (d_max < (DistT)0.0)
-      v[i] = d_max * d_max;
-    else
-      v[i] = (DistT)0.0;
+    DistT d_max = (DistT)q[i] - (DistT)box.max(i);
+    DistT d = std::max((DistT)0.0, std::max(d_min, d_max));
+    v[i] = d * d;
   }
 }
 
@@ -181,19 +177,26 @@ void MaxDist2Vec(DistT* v, const Q* q, const Box<T, dim>& box) {
 
 template <typename Q, typename T, int dim, typename DistT>
 DistT MinDist2(const Q* p, const Box<T, dim>& box) {
-  DistT min_vector[dim];
-  MinDist2Vec<T, Q, dim, DistT>(min_vector, p, box);
   DistT dist2 = (DistT)0.0;
-  for (int i = 0; i < dim; i++) dist2 += min_vector[i];
+  for (int i = 0; i < dim; i++) {
+    DistT d_min = (DistT)box.min(i) - (DistT)p[i];
+    DistT d_max = (DistT)p[i] - (DistT)box.max(i);
+    DistT d = std::max((DistT)0.0, std::max(d_min, d_max));
+    dist2 += d * d;
+  }
   return dist2;
 }
 
 template <typename Q, typename T, int dim, typename DistT>
 DistT MaxDist2(const Q* p, const Box<T, dim>& box) {
-  DistT max_vector[dim];
-  MaxDist2Vec<T, Q, dim, DistT>(max_vector, p, box);
   DistT dist2 = (DistT)0.0;
-  for (int i = 0; i < dim; i++) dist2 += max_vector[i];
+  for (int i = 0; i < dim; i++) {
+    DistT d_min = (DistT)box.min(i) - (DistT)p[i];
+    d_min = d_min * d_min;
+    DistT d_max = (DistT)box.max(i) - (DistT)p[i];
+    d_max = d_max * d_max;
+    dist2 += std::max(d_min, d_max);
+  }
   return dist2;
 }
 
