@@ -32,12 +32,10 @@ struct SmallNode {
       return -1;
   }
   int RightChildIndex(int current_index) const {
-    if ((child_offset & 3) == 3)
-      return (child_offset >> 2) + 1 + current_index;
-    else if ((child_offset & 3) == 1)
-      return (child_offset >> 2) + current_index;
-    else
-      return -1;
+    return (child_offset & 1)
+               ? (int)((child_offset >> 2) + ((child_offset >> 1) & 1)) +
+                     current_index
+               : -1;
   }
   T split_value;
   unsigned int split_index;   // last 3 bits used to encode split dim

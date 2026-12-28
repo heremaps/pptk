@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <queue>
+#include <type_traits>
 #include <vector>
 #include "kdtree.h"
 
@@ -345,30 +346,97 @@ DistT VectorLength2(const DistT* v) {
   return length2;
 }
 
+template <typename DistT, int dim>
+inline DistT SumBoxDist2(const DistT* box_dist2) {
+  DistT dist2 = (DistT)0.0;
+  for (int i = 0; i < dim; i++) dist2 += box_dist2[i];
+  return dist2;
+}
+
+template <typename Pair>
+class KnnHeap {
+ public:
+  static const int kInlineCap = 64;
+
+  explicit KnnHeap(int capacity)
+      : data_(reinterpret_cast<Pair*>(inline_buf_)), size_(0) {
+    if (capacity > kInlineCap) {
+      heap_buf_.resize(capacity);
+      data_ = &heap_buf_[0];
+    }
+  }
+
+  inline int size() const { return size_; }
+  inline const Pair& top() const { return data_[0]; }
+
+  inline void push(const Pair& p) {
+    int idx = size_++;
+    while (idx > 0) {
+      int parent = (idx - 1) >> 1;
+      if (!(data_[parent] < p)) break;
+      data_[idx] = data_[parent];
+      idx = parent;
+    }
+    data_[idx] = p;
+  }
+
+  inline void replace_top(const Pair& p) {
+    int idx = 0;
+    int half = size_ >> 1;
+    while (idx < half) {
+      int left = (idx << 1) + 1;
+      int right = left + 1;
+      int largest = (right < size_ && data_[left] < data_[right]) ? right : left;
+      if (!(p < data_[largest])) break;
+      data_[idx] = data_[largest];
+      idx = largest;
+    }
+    data_[idx] = p;
+  }
+
+  inline Pair pop_top() {
+    Pair top_val = data_[0];
+    --size_;
+    if (size_ > 0) {
+      Pair last = data_[size_];
+      replace_top(last);
+    }
+    return top_val;
+  }
+
+ private:
+  typename std::aligned_storage<sizeof(Pair), alignof(Pair)>::type
+      inline_buf_[kInlineCap];
+  std::vector<Pair> heap_buf_;
+  Pair* data_;
+  int size_;
+};
+
 template <typename T, typename Q, int dim>
 void KNearestNeighborsHelper(
-    typename KdTree<T, dim>::PriorityQueue& nearest_neighbors,
-    Box<T, dim>& node_box, int begin_index, int end_index, Node<T>* node,
-    const Q* q, const int k,
+    KnnHeap<typename KdTree<T, dim>::Pair>& nearest_neighbors,
+    Box<T, dim>& node_box, typename KdTree<T, dim>::DistT* box_dist2,
+    int begin_index, int end_index, Node<T>* node, const Q* q, const int k,
     const typename KdTree<T, dim>::DistT r2,  // distance squared
-    const std::vector<T>& points) {
+    const T* points) {
   // assumes k > 0
   // assumes squared distance to current node is less than r2
   typedef typename KdTree<T, dim>::DistT DistT;
   typedef typename KdTree<T, dim>::Pair Pair;
   int num_points = end_index - begin_index;
   if (!node ||  // node is a leaf
-      num_points <= k - (int)nearest_neighbors.size() &&
-          MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
+      (num_points <= k - nearest_neighbors.size() &&
+       MaxDist2<Q, T, dim, DistT>(q, node_box) < r2)) {
+    DistT limit = (nearest_neighbors.size() == k) ? nearest_neighbors.top().dist2 : r2;
     for (int i = begin_index; i < end_index; i++) {
       DistT dist2 = PointDistance2<Q, T, DistT, dim>(q, &points[i * dim]);
-      if (dist2 >= r2) continue;
-      if (nearest_neighbors.size() < k)
+      if (dist2 >= limit) continue;
+      if (nearest_neighbors.size() < k) {
         nearest_neighbors.push(Pair(i, dist2));
-      else if (dist2 < nearest_neighbors.top().dist2) {
-        // nearest_neighbors.size() == k
-        nearest_neighbors.pop();
-        nearest_neighbors.push(Pair(i, dist2));
+        if (nearest_neighbors.size() == k) limit = nearest_neighbors.top().dist2;
+      } else {
+        nearest_neighbors.replace_top(Pair(i, dist2));
+        limit = nearest_neighbors.top().dist2;
       }
     }
   } else {  // node is not a leaf
@@ -382,7 +450,7 @@ void KNearestNeighborsHelper(
     NodeInfo near, far;
     T split_value = node->split_value;
     unsigned int split_dim = node->split_dim;
-    if (q[split_dim] < node->split_value) {
+    if (q[split_dim] < split_value) {
       near.ptr = node->left;
       near.begin = begin_index;
       near.end = node->split_index;
@@ -405,7 +473,7 @@ void KNearestNeighborsHelper(
     if (near.begin < near.end) {  // near child is non-empty
       T temp = node_box.val(split_dim, near.side);
       node_box.val(split_dim, near.side) = split_value;
-      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box,
+      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box, box_dist2,
                                          near.begin, near.end, near.ptr, q, k,
                                          r2, points);
       node_box.val(split_dim, near.side) = temp;
@@ -414,47 +482,47 @@ void KNearestNeighborsHelper(
     if (far.begin == far.end)  // far child is empty
       return;
 
-    T temp = node_box.val(split_dim, far.side);
-    node_box.val(split_dim, far.side) = split_value;
-    DistT far_dist2 = MinDist2<Q, T, dim, DistT>(q, node_box);
-    if (far_dist2 < r2) {
-      if (nearest_neighbors.size() < k ||
-          far_dist2 < nearest_neighbors.top().dist2)
-        KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box,
-                                           far.begin, far.end, far.ptr, q, k,
-                                           r2, points);
+    DistT old_d2 = box_dist2[split_dim];
+    DistT diff = (DistT)split_value - (DistT)q[split_dim];
+    box_dist2[split_dim] = diff * diff;
+    DistT far_dist2 = SumBoxDist2<DistT, dim>(box_dist2);
+    DistT limit = (nearest_neighbors.size() == k) ? nearest_neighbors.top().dist2 : r2;
+    if (far_dist2 < limit) {
+      T temp = node_box.val(split_dim, far.side);
+      node_box.val(split_dim, far.side) = split_value;
+      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box, box_dist2,
+                                         far.begin, far.end, far.ptr, q, k, r2,
+                                         points);
+      node_box.val(split_dim, far.side) = temp;
     }
-    node_box.val(split_dim, far.side) = temp;
+    box_dist2[split_dim] = old_d2;
   }
 }
 
 template <typename T, typename Q, int dim>
 void KNearestNeighborsHelper(
-    typename KdTree<T, dim>::PriorityQueue& nearest_neighbors,
-    Box<T, dim>& node_box, int begin_index, int end_index, int node_index,
-    const Q* q, const int k,
+    KnnHeap<typename KdTree<T, dim>::Pair>& nearest_neighbors,
+    Box<T, dim>& node_box, typename KdTree<T, dim>::DistT* box_dist2,
+    int begin_index, int end_index, int node_index, const Q* q, const int k,
     const typename KdTree<T, dim>::DistT r2,  // distance squared
-    const std::vector<SmallNode<T> >& nodes, const std::vector<T>& points) {
+    const SmallNode<T>* nodes, const T* points) {
   // assumes k > 0
   // assumes squared distance to current node is less than r2
   typedef typename KdTree<T, dim>::DistT DistT;
   typedef typename KdTree<T, dim>::Pair Pair;
   if (node_index == -1 ||
-      end_index - begin_index <= k - (int)nearest_neighbors.size() &&
-          MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
-    // TODO: consider accelerating special case of degenerate node extent
-    //       i.e. all points in leaf are coinciding
+      (end_index - begin_index <= k - nearest_neighbors.size() &&
+       MaxDist2<Q, T, dim, DistT>(q, node_box) < r2)) {
+    DistT limit = (nearest_neighbors.size() == k) ? nearest_neighbors.top().dist2 : r2;
     for (int i = begin_index; i < end_index; i++) {
       DistT dist2 = PointDistance2<Q, T, DistT, dim>(q, &points[i * dim]);
-      if (dist2 >= r2) continue;
-      if (nearest_neighbors.size() < k)
+      if (dist2 >= limit) continue;
+      if (nearest_neighbors.size() < k) {
         nearest_neighbors.push(Pair(i, dist2));
-      else if (dist2 < nearest_neighbors.top().dist2) {
-        // nearest_neighbors.size() == k
-        // TODO: consider merging pop and push in a customized priority
-        //       queue implementation
-        nearest_neighbors.pop();
-        nearest_neighbors.push(Pair(i, dist2));
+        if (nearest_neighbors.size() == k) limit = nearest_neighbors.top().dist2;
+      } else {
+        nearest_neighbors.replace_top(Pair(i, dist2));
+        limit = nearest_neighbors.top().dist2;
       }
     }
   } else {  // node_index != -1
@@ -493,7 +561,7 @@ void KNearestNeighborsHelper(
     if (near.begin < near.end) {  // near child is non-empty
       T temp = node_box.val(split_dim, near.side);
       node_box.val(split_dim, near.side) = split_value;
-      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box,
+      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box, box_dist2,
                                          near.begin, near.end, near.index, q, k,
                                          r2, nodes, points);
       node_box.val(split_dim, near.side) = temp;
@@ -502,29 +570,31 @@ void KNearestNeighborsHelper(
     if (far.begin == far.end)  // far child is empty
       return;
 
-    T temp = node_box.val(split_dim, far.side);
-    node_box.val(split_dim, far.side) = split_value;
-    DistT far_dist2 = MinDist2<Q, T, dim, DistT>(q, node_box);
-    if (far_dist2 < r2) {
-      if (nearest_neighbors.size() < k ||
-          far_dist2 < nearest_neighbors.top().dist2)
-        KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box,
-                                           far.begin, far.end, far.index, q, k,
-                                           r2, nodes, points);
+    DistT old_d2 = box_dist2[split_dim];
+    DistT diff = (DistT)split_value - (DistT)q[split_dim];
+    box_dist2[split_dim] = diff * diff;
+    DistT far_dist2 = SumBoxDist2<DistT, dim>(box_dist2);
+    DistT limit = (nearest_neighbors.size() == k) ? nearest_neighbors.top().dist2 : r2;
+    if (far_dist2 < limit) {
+      T temp = node_box.val(split_dim, far.side);
+      node_box.val(split_dim, far.side) = split_value;
+      KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box, box_dist2,
+                                         far.begin, far.end, far.index, q, k,
+                                         r2, nodes, points);
+      node_box.val(split_dim, far.side) = temp;
     }
-    node_box.val(split_dim, far.side) = temp;
+    box_dist2[split_dim] = old_d2;
   }
 }
 
 template <typename T, typename Q, int dim>
 void RNearNeighborsHelper(Indices& results, Box<T, dim>& node_box,
+                          typename KdTree<T, dim>::DistT* box_dist2,
                           int begin_index, int end_index, const Node<T>* node,
                           const Q* q, const typename KdTree<T, dim>::DistT r2,
-                          const std::vector<T>& points) {
+                          const T* points) {
   typedef typename KdTree<T, dim>::DistT DistT;
-  if (MinDist2<Q, T, dim, DistT>(q, node_box) >= r2)
-    return;
-  else if (MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
+  if (MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
     // node is entirely inside r-ball centered at q
     for (int i = begin_index; i < end_index; i++) results.push_back(i);
   } else if (!node) {  // leaf node
@@ -539,34 +609,50 @@ void RNearNeighborsHelper(Indices& results, Box<T, dim>& node_box,
 
     // examine left child node
     if (split_index > begin_index) {  // left child is non-empty
-      T temp = node_box.max(split_dim);
-      node_box.max(split_dim) = split_value;
-      RNearNeighborsHelper<T, Q, dim>(results, node_box, begin_index,
-                                      split_index, node->left, q, r2, points);
-      node_box.max(split_dim) = temp;
+      DistT old_d2 = box_dist2[split_dim];
+      if (q[split_dim] > split_value) {
+        DistT diff = (DistT)q[split_dim] - (DistT)split_value;
+        box_dist2[split_dim] = diff * diff;
+      }
+      if (SumBoxDist2<DistT, dim>(box_dist2) < r2) {
+        T temp = node_box.max(split_dim);
+        node_box.max(split_dim) = split_value;
+        RNearNeighborsHelper<T, Q, dim>(results, node_box, box_dist2,
+                                        begin_index, split_index, node->left, q,
+                                        r2, points);
+        node_box.max(split_dim) = temp;
+      }
+      box_dist2[split_dim] = old_d2;
     }
 
     // examine right child node
     if (split_index < end_index) {  // right child is non-empty
-      T temp = node_box.min(split_dim);
-      node_box.min(split_dim) = split_value;
-      RNearNeighborsHelper<T, Q, dim>(results, node_box, split_index, end_index,
-                                      node->right, q, r2, points);
-      node_box.min(split_dim) = temp;
+      DistT old_d2 = box_dist2[split_dim];
+      if (q[split_dim] < split_value) {
+        DistT diff = (DistT)split_value - (DistT)q[split_dim];
+        box_dist2[split_dim] = diff * diff;
+      }
+      if (SumBoxDist2<DistT, dim>(box_dist2) < r2) {
+        T temp = node_box.min(split_dim);
+        node_box.min(split_dim) = split_value;
+        RNearNeighborsHelper<T, Q, dim>(results, node_box, box_dist2,
+                                        split_index, end_index, node->right, q,
+                                        r2, points);
+        node_box.min(split_dim) = temp;
+      }
+      box_dist2[split_dim] = old_d2;
     }
   }
 }
 
 template <typename T, typename Q, int dim>
 void RNearNeighborsHelper(Indices& results, int begin_index, int end_index,
-                          int node_index, Box<T, dim>& node_box, const Q* q,
+                          int node_index, Box<T, dim>& node_box,
+                          typename KdTree<T, dim>::DistT* box_dist2, const Q* q,
                           const typename KdTree<T, dim>::DistT r2,
-                          const std::vector<SmallNode<T> >& nodes,
-                          const std::vector<T>& points) {
+                          const SmallNode<T>* nodes, const T* points) {
   typedef typename KdTree<T, dim>::DistT DistT;
-  if (MinDist2<Q, T, dim, DistT>(q, node_box) >= r2)
-    return;
-  else if (MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
+  if (MaxDist2<Q, T, dim, DistT>(q, node_box) < r2) {
     // node is entirely inside r-ball centered at q
     for (int i = begin_index; i < end_index; i++) results.push_back(i);
   } else if (node_index == -1) {  // used to indicate leaf node
@@ -578,26 +664,43 @@ void RNearNeighborsHelper(Indices& results, int begin_index, int end_index,
     const SmallNode<T>& node = nodes[node_index];
     int split_dim = node.GetSplitDim();
     int split_index = node.GetSplitIndex();
+    T split_value = node.split_value;
     int left_index = node.LeftChildIndex(node_index);
     int right_index = node.RightChildIndex(node_index);
     // examine left child node
     if (split_index > begin_index) {  // left child is non-empty
-      T temp = node_box.max(split_dim);
-      node_box.max(split_dim) = node.split_value;
-      RNearNeighborsHelper<T, Q, dim>(results, begin_index, split_index,
-                                      left_index, node_box, q, r2, nodes,
-                                      points);
-      node_box.max(split_dim) = temp;
+      DistT old_d2 = box_dist2[split_dim];
+      if (q[split_dim] > split_value) {
+        DistT diff = (DistT)q[split_dim] - (DistT)split_value;
+        box_dist2[split_dim] = diff * diff;
+      }
+      if (SumBoxDist2<DistT, dim>(box_dist2) < r2) {
+        T temp = node_box.max(split_dim);
+        node_box.max(split_dim) = split_value;
+        RNearNeighborsHelper<T, Q, dim>(results, begin_index, split_index,
+                                        left_index, node_box, box_dist2, q, r2,
+                                        nodes, points);
+        node_box.max(split_dim) = temp;
+      }
+      box_dist2[split_dim] = old_d2;
     }
 
     // examine right child node
     if (split_index < end_index) {  // right child is non-empty
-      T temp = node_box.min(split_dim);
-      node_box.min(split_dim) = node.split_value;
-      RNearNeighborsHelper<T, Q, dim>(results, split_index, end_index,
-                                      right_index, node_box, q, r2, nodes,
-                                      points);
-      node_box.min(split_dim) = temp;
+      DistT old_d2 = box_dist2[split_dim];
+      if (q[split_dim] < split_value) {
+        DistT diff = (DistT)split_value - (DistT)q[split_dim];
+        box_dist2[split_dim] = diff * diff;
+      }
+      if (SumBoxDist2<DistT, dim>(box_dist2) < r2) {
+        T temp = node_box.min(split_dim);
+        node_box.min(split_dim) = split_value;
+        RNearNeighborsHelper<T, Q, dim>(results, split_index, end_index,
+                                        right_index, node_box, box_dist2, q, r2,
+                                        nodes, points);
+        node_box.min(split_dim) = temp;
+      }
+      box_dist2[split_dim] = old_d2;
     }
   }
 }
@@ -876,26 +979,30 @@ void KdTree<T, dim>::KNearestNeighbors(Indices& results, const Q* query_point,
                                        int k, DistT r) const {
   results.clear();
   if (k < 1 || r < (DistT)0.0) return;
-  PriorityQueue nearest_neighbors;
+  int num_pts = (int)(points_.size() / dim);
+  if (num_pts == 0) return;
   Box<T, dim> node_box(bounding_box_);
-  if (MinDist2<Q, T, dim, DistT>(query_point, node_box) >= r * r) return;
+  DistT box_dist2[dim];
+  MinDist2Vec<T, Q, dim, DistT>(box_dist2, query_point, node_box);
+  DistT r2 = r * r;
+  if (impl::SumBoxDist2<DistT, dim>(box_dist2) >= r2) return;
+  impl::KnnHeap<Pair> nearest_neighbors(k);
+  const T* points_data = &points_[0];
   if (small_nodes_.empty())
-    impl::KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box, 0,
-                                             (int)points_.size() / dim, root_,
-                                             query_point, k, r * r, points_);
+    impl::KNearestNeighborsHelper<T, Q, dim>(nearest_neighbors, node_box,
+                                             box_dist2, 0, num_pts, root_,
+                                             query_point, k, r2, points_data);
   else {
     impl::KNearestNeighborsHelper<T, Q, dim>(
-        nearest_neighbors, node_box, 0, (int)points_.size() / dim,
-        small_nodes_.empty() ? -1 : 0, query_point, k, r * r, small_nodes_,
-        points_);
+        nearest_neighbors, node_box, box_dist2, 0, num_pts, 0, query_point, k,
+        r2, &small_nodes_[0], points_data);
   }
   // pop out nearest neighbors and insert into results array,
   // at the same time, re-map result indices using reverse_indices_
-  std::size_t num_nearest_neighbors = nearest_neighbors.size();
+  std::size_t num_nearest_neighbors = (std::size_t)nearest_neighbors.size();
   results.resize(num_nearest_neighbors);
   for (int i = (int)num_nearest_neighbors - 1; i >= 0; i--) {
-    results[i] = reverse_indices_[nearest_neighbors.top().index];
-    nearest_neighbors.pop();
+    results[i] = reverse_indices_[nearest_neighbors.pop_top().index];
   }
 }
 
@@ -981,15 +1088,22 @@ void KdTree<T, dim>::RNearNeighbors(Indices& results, const Q* query_point,
                                     DistT r) const {
   results.clear();
   if (r < (DistT)0.0) return;
+  int num_pts = (int)(points_.size() / dim);
+  if (num_pts == 0) return;
   Box<T, dim> node_box(bounding_box_);
+  DistT box_dist2[dim];
+  MinDist2Vec<T, Q, dim, DistT>(box_dist2, query_point, node_box);
+  DistT r2 = r * r;
+  if (impl::SumBoxDist2<DistT, dim>(box_dist2) >= r2) return;
+  const T* points_data = &points_[0];
   if (small_nodes_.empty())
-    impl::RNearNeighborsHelper<T, Q, dim>(results, node_box, 0,
-                                          (int)points_.size() / dim, root_,
-                                          query_point, r * r, points_);
+    impl::RNearNeighborsHelper<T, Q, dim>(results, node_box, box_dist2, 0,
+                                          num_pts, root_, query_point, r2,
+                                          points_data);
   else
-    impl::RNearNeighborsHelper<T, Q, dim>(
-        results, 0, (int)points_.size() / dim, small_nodes_.empty() ? -1 : 0,
-        node_box, query_point, r * r, small_nodes_, points_);
+    impl::RNearNeighborsHelper<T, Q, dim>(results, 0, num_pts, 0, node_box,
+                                          box_dist2, query_point, r2,
+                                          &small_nodes_[0], points_data);
 
   // re-map result indices using reverse_indices_
   for (std::size_t i = 0; i < results.size(); i++) {
